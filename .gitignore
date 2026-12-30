@@ -1,0 +1,14 @@
+# Çalıştırma çıktıları (okunan metin yalnız Release'lerde tutulur)
+cikti/
+onceki/
+modeller/
+gunler.txt
+gecikme.txt
+plan.json
+surum.json
+surum-hata.txt
+*.pdf
+*.tmp
+
+__pycache__/
+*.pyc

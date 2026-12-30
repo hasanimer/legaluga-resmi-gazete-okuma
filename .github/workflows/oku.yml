@@ -1,0 +1,222 @@
+name: Resmî Gazete okuması
+
+on:
+  # Saatler UTC (Türkiye saati = UTC + 3). Ertesi günün sayısı çoğunlukla 21:00-22:45 arasında
+  # çıkar, gün içinde mükerrer sayı eklenebilir. İş yoksa çalıştırma bir dakikadan kısa sürer.
+  schedule:
+    - cron: "23 1,5,9,15 * * *"
+    - cron: "23 22 * * *"
+  # Betik ya da iş akışı değişince yeni sürüm hemen denenir.
+  push:
+    branches: [main]
+    paths:
+      - scripts/oku.py
+      - .github/workflows/oku.yml
+  workflow_dispatch:
+    inputs:
+      gun:
+        description: Son gün (GG.AA.YYYY); boşsa bugün
+        type: string
+        default: ""
+      gun_sayisi:
+        description: Geriye doğru kaç gün (1-31)
+        type: string
+        default: "4"
+
+# İzinler iş başına verilir; jetonu (GH_TOKEN) yalnız gh çağıran adımlar görür.
+permissions: {}
+
+concurrency:
+  group: resmi-gazete-okuma
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  oku:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      TESSDATA_BEST: 62367fe704461011109aafb29855b0ebb74b6f3d
+      TESSDATA_FAST: 88169441a5a6de8aa40939d709b3db1ab4270774
+    steps:
+      - name: Depoyu al
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Birim testleri
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Günleri belirle
+        env:
+          GUN: ${{ inputs.gun }}
+          GUN_SAYISI: ${{ inputs.gun_sayisi || '4' }}
+        run: |
+          python3 scripts/oku.py gunler --gun "$GUN" --gun-sayisi "$GUN_SAYISI" > gunler.txt
+          cat gunler.txt
+
+      - name: Önceki dizinleri indir
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p onceki
+          while IFS= read -r gun; do
+            [[ "$gun" =~ ^[0-9]{8}$ ]] || { echo "::error::Geçersiz gün: $gun"; exit 1; }
+            # 404 kesin yanıttır (o gün henüz okunmadı). Başka hata "okunmadı" sayılmaz: bütün
+            # günü boşuna yeniden okumak yerine çalıştırma durur.
+            for deneme in 1 2 3; do
+              if gh api "repos/$GH_REPO/releases/tags/rg-$gun" > surum.json 2> surum-hata.txt; then
+                if jq -e 'any(.assets[]; .name == "dizin.json")' surum.json > /dev/null; then
+                  if gh release download "rg-$gun" --pattern dizin.json \
+                    --output "onceki/$gun.json" --clobber; then
+                    echo "$gun: önceki dizin alındı"
+                    break
+                  fi
+                else
+                  echo "::warning::rg-$gun sürümünde dizin.json yok; gün yeniden okunacak."
+                  break
+                fi
+              elif grep -q "HTTP 404" surum-hata.txt; then
+                break
+              else
+                cat surum-hata.txt >&2
+              fi
+              if (( deneme == 3 )); then
+                echo "::error::rg-$gun sürümü okunamadı"
+                exit 1
+              fi
+              sleep $(( deneme * 10 ))
+            done
+          done < gunler.txt
+
+      - name: Okunacakları belirle
+        id: plan
+        env:
+          GUN: ${{ inputs.gun }}
+          GUN_SAYISI: ${{ inputs.gun_sayisi || '4' }}
+        run: |
+          python3 scripts/oku.py planla --gun "$GUN" --gun-sayisi "$GUN_SAYISI" \
+            --onceki onceki --plan plan.json --gecikme gecikme.txt
+
+      - name: Okuma araçlarını kur
+        if: steps.plan.outputs.is_var == 'true'
+        run: |
+          for deneme in 1 2 3; do
+            if sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install \
+              -y -qq --no-install-recommends tesseract-ocr poppler-utils > /dev/null; then
+              break
+            fi
+            (( deneme < 3 )) || { echo "::error::Okuma araçları kurulamadı"; exit 1; }
+            sleep $(( deneme * 15 ))
+          done
+          tesseract --version | head -1
+
+      - name: Dil modellerini al
+        if: steps.plan.outputs.is_var == 'true'
+        run: |
+          mkdir -p modeller/tessdata_best modeller/tessdata_fast
+          kok=https://raw.githubusercontent.com/tesseract-ocr
+          for dil in tur eng; do
+            curl -sSfL --retry 4 --retry-all-errors -o "modeller/tessdata_best/$dil.traineddata" \
+              "$kok/tessdata_best/$TESSDATA_BEST/$dil.traineddata"
+            curl -sSfL --retry 4 --retry-all-errors -o "modeller/tessdata_fast/$dil.traineddata" \
+              "$kok/tessdata_fast/$TESSDATA_FAST/$dil.traineddata"
+          done
+          (cd modeller && sha256sum -c ../scripts/modeller.sha256)
+
+      - name: Oku
+        id: oku
+        if: steps.plan.outputs.is_var == 'true'
+        run: |
+          python3 scripts/oku.py oku --plan plan.json --onceki onceki --cikti cikti \
+            --modeller modeller --gecikme gecikme.txt
+
+      - name: Yayımla
+        # "Oku" yarıda kalsa da o ana kadar okunanlar yayımlanır.
+        if: always() && steps.oku.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ -d cikti ]] || { echo "Yayımlanacak dosya yok."; exit 0; }
+          yukle() {
+            local deneme
+            for deneme in 1 2 3 4; do
+              gh release upload "$@" --clobber && return 0
+              (( deneme == 4 )) || sleep $(( deneme * 15 ))
+            done
+            return 1
+          }
+          for klasor in cikti/*/; do
+            gun=$(basename "$klasor")
+            [[ "$gun" =~ ^[0-9]{8}$ ]] || { echo "::error::Geçersiz gün: $gun"; exit 1; }
+            etiket="rg-$gun"
+            if ! gh api "repos/$GH_REPO/releases/tags/$etiket" > /dev/null 2> surum-hata.txt; then
+              grep -q "HTTP 404" surum-hata.txt || { cat surum-hata.txt >&2; exit 1; }
+              gh release create "$etiket" --latest=false \
+                --title "Resmî Gazete ${gun:6:2}.${gun:4:2}.${gun:0:4}" \
+                --notes "Taranmış PDF maddelerin otomatik okunmuş metni. Okuma hatası içerebilir; resmî metin değildir. Kaynak: https://www.resmigazete.gov.tr"
+            fi
+            dosyalar=()
+            for dosya in "$klasor"*.json; do
+              ad=$(basename "$dosya")
+              if [[ "$ad" == dizin.json ]]; then continue; fi
+              [[ "$ad" =~ ^[0-9]{8}(M[0-9]{1,2})?-[0-9]{1,4}\.json$ ]] \
+                || { echo "::error::Geçersiz dosya adı: $ad"; exit 1; }
+              dosyalar+=("$dosya")
+            done
+            if (( ${#dosyalar[@]} > 0 )); then
+              yukle "$etiket" "${dosyalar[@]}" || { echo "::error::$etiket yüklenemedi"; exit 1; }
+            fi
+            # Dizin en son yüklenir: yarım kalan yayında madde okunmamış sayılır, yeniden okunur.
+            yukle "$etiket" "${klasor}dizin.json" || { echo "::error::$etiket dizini yüklenemedi"; exit 1; }
+            echo "$etiket: ${#dosyalar[@]} madde yayımlandı"
+          done
+
+      - name: Özet
+        if: always()
+        run: python3 scripts/oku.py ozet --cikti cikti --dosya "$GITHUB_STEP_SUMMARY"
+
+      - name: Gecikenleri bildir
+        # Okunanlar yayımlandıktan sonra çalışır; kırmızı çalıştırma e-posta bildirimi doğurur.
+        if: always()
+        run: |
+          [[ -s gecikme.txt ]] || exit 0
+          while IFS= read -r satir; do
+            echo "::error::Bir günden uzun süredir okunamıyor: $satir"
+          done < gecikme.txt
+          exit 1
+
+  canli-tut:
+    # GitHub, herkese açık depolarda 60 gün depo etkinliği olmazsa zamanlanmış iş akışlarını
+    # devre dışı bırakır; "etkinleştir" çağrısı bu sayacı sıfırlar. Günde bir kez yeter.
+    if: github.event_name != 'schedule' || github.event.schedule == '23 22 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Zamanlamayı etkin tut
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for deneme in 1 2 3; do
+            if gh api -X PUT "repos/$GH_REPO/actions/workflows/oku.yml/enable"; then
+              echo "İş akışı etkin tutuldu."
+              exit 0
+            fi
+            (( deneme == 3 )) || sleep $(( deneme * 20 ))
+          done
+          echo "::error::İş akışı etkin tutulamadı"
+          exit 1
